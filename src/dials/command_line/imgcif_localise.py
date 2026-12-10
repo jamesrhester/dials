@@ -441,7 +441,13 @@ def localise(cif_path: str | os.PathLike, params) -> Path | None:
     if out_cif.exists() and not params.overwrite and not params.dry_run:
         raise FileExistsError(f"{out_cif} exists; use overwrite=True")
 
-    model = cif.reader(file_path=str(cif_path)).model()
+    try:
+        model = cif.reader(file_path=str(cif_path)).model()
+    except (UnicodeDecodeError, cif.CifParserError) as exc:
+        raise ValueError(
+            f"Cannot parse {cif_path} ({exc}). CIF1 is ASCII text only. "
+            "Percent-encode non-ASCII characters in URIs."
+        ) from exc
     localiser = Localiser(params, cif_path, out_dir)
     manifest: list[ManifestEntry] = []
     n_rows = 0

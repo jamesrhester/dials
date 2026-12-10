@@ -1,7 +1,6 @@
 """Tests for dials.imgcif_localise.
 
-"remote" resources are served by an HTTP
-server on 127.0.0.1x.
+"remote" resources are served by an HTTP server on 127.0.0.1.
 """
 
 from __future__ import annotations
@@ -14,6 +13,7 @@ import json
 import tarfile
 import threading
 import types
+import urllib.parse
 import zipfile
 from pathlib import Path
 
@@ -23,7 +23,13 @@ import libtbx.phil
 
 from dials.command_line import imgcif_localise as mod
 
-MEMBERS = {"scan/img_0001.cbf": b"frame-one", "scan/img_0002.cbf": b"frame-two"}
+# Payloads are opaque binary data. They contain every byte value, CRLF, NUL and
+# Ctrl-Z (0x1A, the text-mode end-of-file marker on Windows), and the first is
+# larger than the 1 MiB download chunk, so text-mode I/O, newline translation
+# and chunk-boundary bugs all show up as changed bytes.
+BINARY_SMALL = bytes(range(256)) + b"\r\n\x00\x1a\r\n"
+BINARY_LARGE = bytes(range(256)) * 4100 + b"\r\n\x00\x1a\r\n"  # just over 1 MiB
+MEMBERS = {"scan/img_0001.cbf": BINARY_LARGE, "scan/img_0002.cbf": BINARY_SMALL}
 
 
 # --------------------------------------------------------------------------
@@ -182,7 +188,7 @@ def test_remote_archive_is_downloaded_and_expanded(name, server, tmp_path):
 
 
 def test_plain_file_download_and_manifest(server, tmp_path):
-    payload = b"\x89HDF\r\n\x1a\n" + b"x" * 1000
+    payload = b"\x89HDF\r\n\x1a\n" + BINARY_LARGE
     (server.root / "data.h5").write_bytes(payload)
     cif_in = write_cif(
         tmp_path / "sweep.cif", [f"1 HDF5 {server.url('data.h5')} . . /entry/data 1"]
@@ -270,6 +276,38 @@ def test_missing_local_file(tmp_path):
     cif_in = write_cif(tmp_path / "sweep.cif", ["1 TIFF missing.tif . . . 1"])
     with pytest.raises(FileNotFoundError):
         mod.localise(cif_in, make_params())
+
+
+def test_percent_encoded_non_ascii_names(server, tmp_path):
+    name = "\u00e9\u65e5\u672c.tif"  # e-acute, then two CJK characters
+    (server.root / name).write_bytes(BINARY_SMALL)
+    quoted = urllib.parse.quote(name)
+    cif_in = write_cif(tmp_path / "sweep.cif", [f"1 TIFF {server.url(quoted)} . . . 1"])
+    out = mod.localise(cif_in, make_params())
+    row = read_rows(out)[0]
+    assert row["uri"].isascii()  # the rewritten imgCIF stays ASCII
+    found = target(out, row["uri"])
+    assert found.name == name  # stored under its real, decoded name
+    assert found.read_bytes() == BINARY_SMALL
+
+
+def test_non_ascii_in_the_cif_gives_a_clear_error(tmp_path):
+    cif_in = tmp_path / "sweep.cif"
+    cif_in.write_bytes((HEADER + "1 TIFF 'caf\u00e9.tif' . . . 1\n").encode("utf-8"))
+    with pytest.raises(ValueError, match="ASCII"):
+        mod.localise(cif_in, make_params())
+
+
+@pytest.mark.parametrize("kind", ["tar", "zip"])
+def test_extraction_keeps_non_ascii_member_names(kind, tmp_path):
+    name = "scan/bild_\u00e9_\u65e5\u672c.cbf"
+    archive = tmp_path / f"u.{kind}"
+    if kind == "tar":
+        write_tar(archive, "w", {name: BINARY_SMALL})
+    else:
+        write_zip(archive, {name: BINARY_SMALL})
+    mod.safe_extract(archive, tmp_path / "dest")
+    assert (tmp_path / "dest" / name).read_bytes() == BINARY_SMALL
 
 
 def test_absolute_uri_style(tmp_path):
