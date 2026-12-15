@@ -10,10 +10,9 @@ files, so this command
   1. downloads every remote resource (with retries and checksum checks),
   2. expands archives (tar, tar.gz, zip) into a local directory, and
   3. writes a new imgCIF whose ``array_data_external_data`` entries point
-     directly at the local files using file: URIs
+     directly at the local files.
 
-The input imgCIF is never modified. The new imgCIF file is suitable for import
-using dials.import.
+The input imgCIF is never modified.
 """
 
 from __future__ import annotations
@@ -441,13 +440,17 @@ def localise(cif_path: str | os.PathLike, params) -> Path | None:
     if out_cif.exists() and not params.overwrite and not params.dry_run:
         raise FileExistsError(f"{out_cif} exists; use overwrite=True")
 
+    # imgCIF input is limited to plain ASCII (CIF 1.1). Check this ourselves so
+    # the behaviour does not depend on how a given cctbx parser treats UTF-8.
+    if not cif_path.read_bytes().isascii():
+        raise ValueError(
+            f"{cif_path} contains non-ASCII characters. imgCIF input must be "
+            "plain ASCII (CIF 1.1): percent-encode non-ASCII characters in URIs."
+        )
     try:
         model = cif.reader(file_path=str(cif_path)).model()
     except (UnicodeDecodeError, cif.CifParserError) as exc:
-        raise ValueError(
-            f"Cannot parse {cif_path} ({exc}). CIF1 is ASCII text only. "
-            "Percent-encode non-ASCII characters in URIs."
-        ) from exc
+        raise ValueError(f"Cannot parse {cif_path}: {exc}") from exc
     localiser = Localiser(params, cif_path, out_dir)
     manifest: list[ManifestEntry] = []
     n_rows = 0

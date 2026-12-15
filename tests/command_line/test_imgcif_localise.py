@@ -33,62 +33,45 @@ MEMBERS = {"scan/img_0001.cbf": BINARY_LARGE, "scan/img_0002.cbf": BINARY_SMALL}
 
 
 # --------------------------------------------------------------------------
-# A local HTTP server that records requests
+# A local HTTP server that records requests and has a configurable number
+# of failures before returning the requested file
 # --------------------------------------------------------------------------
 class RecordingHandler(http.server.SimpleHTTPRequestHandler):
     def log_message(self, *args):  # keep test output quiet
         pass
 
     def do_GET(self):
+        n = len(self.server.hits)
         self.server.hits.append(self.path)
-        super().do_GET()
-
-
-class FlakyHandler(RecordingHandler):
-    """Fails the first `failures` requests with 503, then behaves normally."""
-
-    failures = 2
-
-    def do_GET(self):
-        if len(self.server.hits) < self.failures:
-            self.server.hits.append(self.path)
+        if n < self.server.fail_first:
             self.send_error(503)
         else:
             super().do_GET()
 
 
 @pytest.fixture
-def make_server(tmp_path):
+def server(tmp_path):
     """Factory: start a server over tmp_path/www, return an object with .root,
     .url(name) and .hits. All servers are shut down at the end of the test."""
-    started = []
 
-    def _make(handler_cls=RecordingHandler):
-        root = tmp_path / "www"
-        root.mkdir(exist_ok=True)
-        handler = functools.partial(handler_cls, directory=str(root))
-        httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 8002), handler)
-        httpd.hits = []
-        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
-        thread.start()
-        started.append((httpd, thread))
-        port = httpd.server_address[1]
-        return types.SimpleNamespace(
-            root=root,
-            hits=httpd.hits,
-            url=lambda name: f"http://127.0.0.1:{port}/{name}",
-        )
+    root = tmp_path / "www"
+    root.mkdir(exist_ok=True)
+    handler = functools.partial(RecordingHandler, directory=str(root))
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 8002), handler)
+    httpd.hits, httpd.fail_first = [], 0
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    port = httpd.server_address[1]
+    yield types.SimpleNamespace(
+        root=root,
+        hits=httpd.hits,
+        httpd=httpd,
+        url=lambda name: f"http://127.0.0.1:{port}/{name}",
+    )
 
-    yield _make
-    for httpd, thread in started:
-        httpd.shutdown()
-        httpd.server_close()
-        thread.join()
-
-
-@pytest.fixture
-def server(make_server):
-    return make_server()
+    httpd.shutdown()
+    httpd.server_close()
+    thread.join()
 
 
 # --------------------------------------------------------------------------
@@ -176,7 +159,7 @@ def test_remote_archive_is_downloaded_and_expanded(name, server, tmp_path):
     out = mod.localise(cif_in, make_params())
 
     rows = read_rows(out)
-    assert len(rows) == 2
+    assert len(rows) == len(MEMBERS)
     for row, (member, data) in zip(rows, MEMBERS.items()):
         assert row["archive_format"] == "." and row["archive_path"] == "."
         assert not row["uri"].startswith(("http", "file:", "/"))
@@ -205,17 +188,16 @@ def test_plain_file_download_and_manifest(server, tmp_path):
     assert entry["downloaded_md5"] == hashlib.md5(payload).hexdigest()
 
 
-def test_same_basename_from_different_urls(make_server, tmp_path):
-    srv = make_server()
-    (srv.root / "a").mkdir()
-    (srv.root / "b").mkdir()
-    (srv.root / "a" / "f.tif").write_bytes(b"AAA")
-    (srv.root / "b" / "f.tif").write_bytes(b"BBB")
+def test_same_basename_from_different_urls(server, tmp_path):
+    (server.root / "a").mkdir()
+    (server.root / "b").mkdir()
+    (server.root / "a" / "f.tif").write_bytes(b"AAA")
+    (server.root / "b" / "f.tif").write_bytes(b"BBB")
     cif_in = write_cif(
         tmp_path / "sweep.cif",
         [
-            f"1 TIFF {srv.url('a/f.tif')} . . . 1",
-            f"2 TIFF {srv.url('b/f.tif')} . . . 1",
+            f"1 TIFF {server.url('a/f.tif')} . . . 1",
+            f"2 TIFF {server.url('b/f.tif')} . . . 1",
         ],
     )
     out = mod.localise(cif_in, make_params())
@@ -292,6 +274,7 @@ def test_percent_encoded_non_ascii_names(server, tmp_path):
 
 
 def test_non_ascii_in_the_cif_gives_a_clear_error(tmp_path):
+
     cif_in = tmp_path / "sweep.cif"
     cif_in.write_bytes((HEADER + "1 TIFF 'caf\u00e9.tif' . . . 1\n").encode("utf-8"))
     with pytest.raises(ValueError, match="ASCII"):
@@ -348,14 +331,16 @@ def test_rerun_uses_cache_unless_refetch(server, tmp_path):
     assert len(server.hits) == 2
 
 
-def test_transient_server_errors_are_retried(make_server, tmp_path, monkeypatch):
+def test_transient_server_errors_are_retried(server, tmp_path, monkeypatch):
     monkeypatch.setattr(mod.time, "sleep", lambda s: None)
-    srv = make_server(FlakyHandler)
-    (srv.root / "f.tif").write_bytes(b"tiff")
-    cif_in = write_cif(tmp_path / "sweep.cif", [f"1 TIFF {srv.url('f.tif')} . . . 1"])
+    server.httpd.fail_first = 2
+    (server.root / "f.tif").write_bytes(b"tiff")
+    cif_in = write_cif(
+        tmp_path / "sweep.cif", [f"1 TIFF {server.url('f.tif')} . . . 1"]
+    )
     out = mod.localise(cif_in, make_params(**{"download.retries": 3}))
     assert target(out, read_rows(out)[0]["uri"]).read_bytes() == b"tiff"
-    assert len(srv.hits) == 3  # two 503s, then success
+    assert len(server.hits) == 3  # two 503s, then success
 
 
 def test_client_errors_are_not_retried(server, tmp_path):
