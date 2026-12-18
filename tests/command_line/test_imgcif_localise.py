@@ -10,6 +10,7 @@ import hashlib
 import http.server
 import io
 import json
+import logging
 import tarfile
 import threading
 import types
@@ -237,21 +238,25 @@ def test_missing_archive_member(server, tmp_path):
 # --------------------------------------------------------------------------
 # Local references (no server needed)
 # --------------------------------------------------------------------------
-def test_local_references_are_normalised(tmp_path):
+def test_local_references_are_normalised(server, tmp_path):
     data_dir = tmp_path / "my data"
     data_dir.mkdir()
     (data_dir / "f.tif").write_bytes(b"tiff")
     (tmp_path / "g.tif").write_bytes(b"tiff2")
+    (server.root / "r.tif").write_bytes(b"remote")
     cif_in = write_cif(
         tmp_path / "sweep.cif",
         [
             "1 TIFF 'my%20data/f.tif' . . . 1",  # relative, percent-encoded
             f"2 TIFF {(tmp_path / 'g.tif').as_uri()} . . . 1",  # file: URI
+            # An all-local imgCIF is left alone, so add a remote entry to make
+            # the command rewrite the file.
+            f"3 TIFF {server.url('r.tif')} . . . 1",
         ],
     )
     out = mod.localise(cif_in, make_params())
     contents = [target(out, r["uri"]).read_bytes() for r in read_rows(out)]
-    assert contents == [b"tiff", b"tiff2"]
+    assert contents == [b"tiff", b"tiff2", b"remote"]
 
 
 def test_missing_local_file(tmp_path):
@@ -293,11 +298,67 @@ def test_extraction_keeps_non_ascii_member_names(kind, tmp_path):
     assert (tmp_path / "dest" / name).read_bytes() == BINARY_SMALL
 
 
-def test_absolute_uri_style(tmp_path):
-    (tmp_path / "f.tif").write_bytes(b"tiff")
+def test_already_local_imgcif_is_left_alone(tmp_path, caplog):
+    (tmp_path / "my data").mkdir()
+    (tmp_path / "my data" / "f.tif").write_bytes(b"tiff")
+    (tmp_path / "g.tif").write_bytes(b"tiff2")
+    cif_in = write_cif(
+        tmp_path / "sweep.cif",
+        [
+            "1 TIFF 'my%20data/f.tif' . . . 1",
+            f"2 TIFF {(tmp_path / 'g.tif').as_uri()} . . . 1",
+        ],
+    )
+    before = cif_in.read_text()
+    with caplog.at_level(logging.INFO, logger=mod.logger.name):
+        result = mod.localise(cif_in, make_params())
+    assert result == cif_in.resolve()  # the input is the imgCIF to use
+    assert "nothing to do" in caplog.text
+    assert cif_in.read_text() == before
+    assert not (tmp_path / "sweep_local").exists()
+
+
+def test_empty_local_file_prevents_the_shortcut(tmp_path, caplog):
+    (tmp_path / "f.tif").write_bytes(b"")
     cif_in = write_cif(tmp_path / "sweep.cif", ["1 TIFF f.tif . . . 1"])
+    with caplog.at_level(logging.WARNING, logger=mod.logger.name):
+        out = mod.localise(cif_in, make_params())
+    assert out != cif_in.resolve() and out.is_file()  # processed as usual
+    assert "is empty" in caplog.text
+
+
+def test_mixed_local_and_remote_entries_are_localised(server, tmp_path):
+    (tmp_path / "f.tif").write_bytes(b"local")
+    (server.root / "r.tif").write_bytes(b"remote")
+    cif_in = write_cif(
+        tmp_path / "sweep.cif",
+        ["1 TIFF f.tif . . . 1", f"2 TIFF {server.url('r.tif')} . . . 1"],
+    )
+    out = mod.localise(cif_in, make_params())
+    assert out != cif_in.resolve()
+    contents = [target(out, r["uri"]).read_bytes() for r in read_rows(out)]
+    assert contents == [b"local", b"remote"]
+
+
+def test_local_archive_is_still_expanded(tmp_path):
+    write_tar(tmp_path / "frames.tar", "w")
+    cif_in = write_cif(
+        tmp_path / "sweep.cif", ["1 CBF frames.tar TAR scan/img_0001.cbf . 1"]
+    )
+    out = mod.localise(cif_in, make_params())
+    assert out != cif_in.resolve()
+    assert target(out, read_rows(out)[0]["uri"]).read_bytes() == BINARY_LARGE
+
+
+def test_absolute_uri_style(server, tmp_path):
+    (tmp_path / "f.tif").write_bytes(b"tiff")
+    (server.root / "r.tif").write_bytes(b"remote")
+    cif_in = write_cif(
+        tmp_path / "sweep.cif",
+        ["1 TIFF f.tif . . . 1", f"2 TIFF {server.url('r.tif')} . . . 1"],
+    )
     out = mod.localise(cif_in, make_params(**{"output.uri_style": "absolute"}))
-    assert read_rows(out)[0]["uri"].startswith("file:///")
+    assert all(r["uri"].startswith("file:///") for r in read_rows(out))
 
 
 # --------------------------------------------------------------------------
@@ -313,22 +374,114 @@ def test_dry_run_neither_fetches_nor_writes(server, tmp_path):
     assert not (tmp_path / "sweep_local").exists()
 
 
-def test_rerun_uses_cache_unless_refetch(server, tmp_path):
+def test_dry_run_notices_files_already_downloaded(server, tmp_path, caplog):
+    (server.root / "f.tif").write_bytes(b"tiff")
+    (server.root / "g.tif").write_bytes(b"tiff")
+    cif_in = write_cif(
+        tmp_path / "sweep.cif",
+        [
+            f"1 TIFF {server.url('f.tif')} . . . 1",
+            f"2 TIFF {server.url('g.tif')} . . . 1",
+        ],
+    )
+    downloads = tmp_path / "sweep_local" / "downloads"
+    downloads.mkdir(parents=True)
+    (downloads / "f.tif").write_bytes(b"already here")  # only f.tif is present
+
+    with caplog.at_level(logging.INFO, logger=mod.logger.name):
+        assert mod.localise(cif_in, make_params(dry_run=True)) is None
+    assert "already downloaded" in caplog.text
+    assert "Would download" in caplog.text and "g.tif" in caplog.text
+    assert server.hits == []
+    assert not (tmp_path / "sweep_local" / "sweep_local.cif").exists()
+    assert (downloads / "f.tif").read_bytes() == b"already here"
+
+
+def test_dry_run_does_not_extract_a_downloaded_archive(server, tmp_path, caplog):
+    import tarfile
+
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "m.tif").write_bytes(b"tiff")
+    downloads = tmp_path / "sweep_local" / "downloads"
+    downloads.mkdir(parents=True)
+    with tarfile.open(downloads / "a.tar.gz", "w:gz") as tf:
+        tf.add(src / "m.tif", arcname="m.tif")
+    cif_in = write_cif(
+        tmp_path / "sweep.cif",
+        [f"1 TIFF {server.url('a.tar.gz')} TAR m.tif . 1"],
+    )
+    with caplog.at_level(logging.INFO, logger=mod.logger.name):
+        assert mod.localise(cif_in, make_params(dry_run=True)) is None
+    assert "already downloaded" in caplog.text
+    assert "Would extract" in caplog.text
+    assert not (tmp_path / "sweep_local" / "extracted").exists()
+    assert server.hits == []
+
+
+def test_rerun_reuses_files_and_always_rewrites_the_imgcif(server, tmp_path):
     (server.root / "f.tif").write_bytes(b"tiff")
     cif_in = write_cif(
         tmp_path / "sweep.cif", [f"1 TIFF {server.url('f.tif')} . . . 1"]
     )
-    mod.localise(cif_in, make_params())
+    out = mod.localise(cif_in, make_params())
     assert len(server.hits) == 1
 
-    with pytest.raises(FileExistsError):  # output exists
-        mod.localise(cif_in, make_params())
+    out.write_text("stale")  # a second run must regenerate the output
+    again = mod.localise(cif_in, make_params())
+    assert again == out and "downloads/f.tif" in out.read_text()
+    assert len(server.hits) == 1  # the existing file was reused
 
-    mod.localise(cif_in, make_params(overwrite=True))
-    assert len(server.hits) == 1  # served from the local cache
-
-    mod.localise(cif_in, make_params(overwrite=True, refetch=True))
+    mod.localise(cif_in, make_params(refetch=True))
     assert len(server.hits) == 2
+
+
+def test_existing_file_failing_its_md5_is_used_with_a_warning(
+    server, tmp_path, monkeypatch, caplog
+):
+    (server.root / "f.tif").write_bytes(b"tiff")
+    cif_in = write_cif(
+        tmp_path / "sweep.cif", [f"1 TIFF {server.url('f.tif')} . . . 1"]
+    )
+    out = mod.localise(cif_in, make_params())
+    assert len(server.hits) == 1
+
+    monkeypatch.setattr(mod, "expected_md5", lambda url, timeout: "0" * 32)
+    with caplog.at_level(logging.WARNING, logger=mod.logger.name):
+        again = mod.localise(cif_in, make_params())
+
+    assert len(server.hits) == 1  # not downloaded again
+    assert again == out and read_rows(out)  # imgCIF rewritten regardless
+    assert "does not match the published MD5" in caplog.text
+    assert "refetch=True" in caplog.text
+    manifest = json.loads(out.with_suffix(".manifest.json").read_text())
+    assert manifest["entries"][0]["md5_status"] == "mismatch"
+
+
+def test_matching_md5_is_recorded_as_verified(server, tmp_path, monkeypatch):
+    payload = b"tiff"
+    (server.root / "f.tif").write_bytes(payload)
+    monkeypatch.setattr(
+        mod, "expected_md5", lambda url, timeout: hashlib.md5(payload).hexdigest()
+    )
+    cif_in = write_cif(
+        tmp_path / "sweep.cif", [f"1 TIFF {server.url('f.tif')} . . . 1"]
+    )
+    out = mod.localise(cif_in, make_params())
+    manifest = json.loads(out.with_suffix(".manifest.json").read_text())
+    assert manifest["entries"][0]["md5_status"] == "verified"
+
+
+def test_output_may_not_replace_the_input(server, tmp_path):
+    (server.root / "f.tif").write_bytes(b"tiff")
+    cif_in = write_cif(
+        tmp_path / "sweep.cif", [f"1 TIFF {server.url('f.tif')} . . . 1"]
+    )
+    params = make_params(**{"output.directory": tmp_path, "output.cif": "sweep.cif"})
+    with pytest.raises(ValueError, match="replace the input"):
+        mod.localise(cif_in, params)
+    assert "http://" in cif_in.read_text()  # the input is untouched
+    assert server.hits == []  # and nothing was fetched
 
 
 def test_transient_server_errors_are_retried(server, tmp_path, monkeypatch):

@@ -57,6 +57,15 @@ directory next to the input, named <stem>_local:
     downloads/                  files fetched from remote URIs
     extracted/                  expanded archives
 
+If every entry in the imgCIF is already an existing, non-empty local file (and
+none refers to an archive) there is nothing to do: the command says so and
+writes nothing.
+
+Running the command again is safe and cheap. Files that are already present
+are reused rather than downloaded again (if one fails its published checksum a
+warning is given, but it is still used; set refetch=True to download it again),
+and the rewritten imgCIF is always regenerated.
+
 With output.uri_style=relative (the default) the rewritten URIs are relative
 references (percent-encoded) resolved against the directory of the imgCIF, so
 the whole directory can be moved. With output.uri_style=absolute they are
@@ -104,12 +113,11 @@ phil_scope = libtbx.phil.parse(
         .help = "Verify downloads against checksums published by the host,"
                 "where available (currently Zenodo)."
     }
-    overwrite = False
-      .type = bool
-      .help = "Overwrite an existing rewritten imgCIF."
     refetch = False
       .type = bool
-      .help = "Download and extract again even if local copies exist."
+      .help = "Download and extract again even if local copies already exist."
+              "Without this, existing files are reused, with a warning if one"
+              "fails a published checksum."
     dry_run = False
       .type = bool
       .help = "Report what would be done without downloading or writing."
@@ -207,6 +215,39 @@ def format_uri(target: Path, out_dir: Path, style: str) -> str:
     return urllib.parse.quote(Path(rel).as_posix())
 
 
+def local_files_ready(model, base_dir: Path) -> bool:
+    """True if every external data entry is an existing, non-empty local file
+    and none refers to an archive, so that the imgCIF needs no localising."""
+    found = False
+    for block in model.values():
+        table = ExternalDataTable.find(block)
+        if table is None:
+            continue
+        if not table.has("uri"):
+            return False
+        for row in range(table.n_rows):
+            found = True
+            uri = table.get("uri", row)
+            if uri is None or is_remote(uri):
+                return False
+            if table.get("archive_format", row) or table.get("archive_path", row):
+                return False
+            try:
+                path = local_path_from_uri(uri, base_dir)
+            except ValueError:
+                return False
+            if not path.is_file():
+                return False
+            if path.stat().st_size == 0:
+                logger.warning(
+                    "%s exists but is empty, so the imgCIF is not treated as "
+                    "already localised",
+                    path,
+                )
+                return False
+    return found
+
+
 # --------------------------------------------------------------------------
 # Downloading
 # --------------------------------------------------------------------------
@@ -257,16 +298,30 @@ def fetch(
     timeout: float,
     retries: int,
     md5: str | None,
-    overwrite: bool,
-) -> str:
-    """Download url to dest atomically. Returns the MD5 of the stored file."""
+    refetch: bool,
+) -> tuple[str, bool | None]:
+    """Download url to dest atomically.
+
+    Returns (md5 of the stored file, checksum status), where the status is True
+    if it matched the published checksum, False if it did not, and None if no
+    checksum was available. A file that already exists is used as it is, even
+    if it fails its checksum, unless refetch is set.
+    """
     dest.parent.mkdir(parents=True, exist_ok=True)
-    if dest.exists() and not overwrite:
+    if dest.exists() and not refetch:
         actual = md5_of(dest)
-        if md5 is None or actual == md5:
-            logger.info("Using existing %s", dest)
-            return actual
-        logger.warning("Existing %s fails its checksum; downloading again", dest)
+        if md5 is not None and actual != md5:
+            logger.warning(
+                "%s already exists but does not match the published MD5 "
+                "(%s, expected %s); using it anyway. Set refetch=True to "
+                "download it again.",
+                dest,
+                actual,
+                md5,
+            )
+            return actual, False
+        logger.info("%s already exists; not downloading it again", dest)
+        return actual, (True if md5 is not None else None)
 
     part = dest.with_name(dest.name + ".part")
     last_error: Exception | None = None
@@ -286,7 +341,7 @@ def fetch(
             if md5 is not None and actual != md5:
                 raise ChecksumError(f"MD5 mismatch for {url}: {actual} != {md5}")
             os.replace(part, dest)
-            return actual
+            return actual, (True if md5 is not None else None)
         except (OSError, ChecksumError) as exc:  # URLError is an OSError
             last_error = exc
             fatal = (
@@ -346,6 +401,7 @@ class ManifestEntry:
     original_uri: str
     local_file: str
     downloaded_md5: str | None = None
+    md5_status: str | None = None  # "verified", "mismatch" or "unchecked"
     archive_member: str | None = None
 
 
@@ -357,12 +413,13 @@ class Localiser:
         self.downloads = out_dir / "downloads"
         self.extracted = out_dir / "extracted"
         self._used_names: dict[str, str] = {}
-        self._resolved: dict[str, tuple[Path | None, str | None]] = {}
+        self._resolved: dict[str, tuple[Path | None, str | None, bool | None]] = {}
         self._extract_dirs: dict[Path, Path] = {}
 
-    def resolve(self, uri: str) -> tuple[Path | None, str | None]:
-        """Local file for uri, downloading if necessary. Returns (path, md5).
-        Under dry_run a remote resource resolves to (None, None)."""
+    def resolve(self, uri: str) -> tuple[Path | None, str | None, bool | None]:
+        """Local file for uri, downloading if necessary. Returns (path, md5,
+        checksum status; see fetch). Under dry_run a remote resource resolves
+        to (None, None, None)."""
         if uri in self._resolved:
             return self._resolved[uri]
         if is_remote(uri):
@@ -371,28 +428,37 @@ class Localiser:
             if self._used_names.get(name, uri) != uri:  # same basename, other URL
                 name = f"{hashlib.sha1(uri.encode()).hexdigest()[:8]}_{name}"
             self._used_names[name] = uri
+            path = self.downloads / name
             if self.params.dry_run:
-                logger.info("Would download %s -> downloads/%s", uri, name)
-                result = (None, None)
+                if path.exists() and not self.params.refetch:
+                    logger.info(
+                        "%s is already downloaded as %s; it would be used as "
+                        "it is (checksum not checked in a dry run)",
+                        uri,
+                        path,
+                    )
+                    result = (path, None, None)
+                else:
+                    logger.info("Would download %s -> downloads/%s", uri, name)
+                    result = (None, None, None)
             else:
                 want = None
                 if self.params.download.verify_checksums:
                     want = expected_md5(uri, self.params.download.timeout)
-                path = self.downloads / name
-                md5 = fetch(
+                md5, status = fetch(
                     uri,
                     path,
                     timeout=self.params.download.timeout,
                     retries=self.params.download.retries,
                     md5=want,
-                    overwrite=self.params.refetch,
+                    refetch=self.params.refetch,
                 )
-                result = (path, md5)
+                result = (path, md5, status)
         else:
             path = local_path_from_uri(uri, self.cif_dir)
             if not path.is_file():
                 raise FileNotFoundError(f"{uri} -> {path} does not exist")
-            result = (path, None)
+            result = (path, None, None)
         self._resolved[uri] = result
         return result
 
@@ -430,15 +496,13 @@ class Localiser:
 
 
 def localise(cif_path: str | os.PathLike, params) -> Path | None:
-    """Localise one imgCIF. Returns the path of the rewritten imgCIF
-    (None for a dry run)."""
+    """Localise one imgCIF. Returns the path of the imgCIF to use: the rewritten
+    one, or the input itself if it needed no changes. None for a dry run."""
     cif_path = Path(cif_path).resolve()
     out_dir = Path(
         params.output.directory or cif_path.with_name(cif_path.stem + "_local")
     ).resolve()
     out_cif = out_dir / (params.output.cif or f"{cif_path.stem}_local.cif")
-    if out_cif.exists() and not params.overwrite and not params.dry_run:
-        raise FileExistsError(f"{out_cif} exists; use overwrite=True")
 
     # imgCIF input is limited to plain ASCII (CIF 1.1). Check this ourselves so
     # the behaviour does not depend on how a given cctbx parser treats UTF-8.
@@ -451,8 +515,29 @@ def localise(cif_path: str | os.PathLike, params) -> Path | None:
         model = cif.reader(file_path=str(cif_path)).model()
     except (UnicodeDecodeError, cif.CifParserError) as exc:
         raise ValueError(f"Cannot parse {cif_path}: {exc}") from exc
+
+    if local_files_ready(model, cif_path.parent):
+        logger.info(
+            "Every external data entry in %s is an existing, non-empty local "
+            "file; nothing to do.",
+            cif_path,
+        )
+        return cif_path
+
+    if out_cif.resolve() == cif_path:
+        raise ValueError(
+            f"The rewritten imgCIF would replace the input file {cif_path}; "
+            "choose a different output.directory or output.cif"
+        )
+    if out_cif.exists() and not params.dry_run:
+        logger.info(
+            "%s already exists and will be rewritten (the input imgCIF is not "
+            "modified)",
+            out_cif,
+        )
     localiser = Localiser(params, cif_path, out_dir)
     manifest: list[ManifestEntry] = []
+    mismatched: set[str] = set()
     n_rows = 0
 
     for block_name, block in model.items():
@@ -469,8 +554,17 @@ def localise(cif_path: str | os.PathLike, params) -> Path | None:
             archive_format = table.get("archive_format", row)
             archive_path = table.get("archive_path", row)
 
-            local, md5 = localiser.resolve(uri)
-            if local is None:  # dry run, remote resource
+            local, md5, status = localiser.resolve(uri)
+            if local is None:  # dry run, remote resource not yet downloaded
+                continue
+            if params.dry_run:
+                # Report, but do not extract or rewrite anything.
+                if archive_format is not None or archive_path is not None:
+                    dest = localiser.extracted / local.name
+                    if (dest / _SENTINEL).exists() and not params.refetch:
+                        logger.info("Would use existing extraction %s", dest)
+                    else:
+                        logger.info("Would extract %s -> %s", local, dest)
                 continue
             member = None
             if archive_format is not None or archive_path is not None:
@@ -483,13 +577,25 @@ def localise(cif_path: str | os.PathLike, params) -> Path | None:
             for tag in ("archive_format", "archive_path"):
                 if table.has(tag):
                     table.set(tag, row, ".")
+            if status is False:
+                mismatched.add(uri)
+            md5_status = {True: "verified", False: "mismatch", None: "unchecked"}[
+                status
+            ]
             manifest.append(
-                ManifestEntry(block_name, row, uri, str(local), md5, member)
+                ManifestEntry(block_name, row, uri, str(local), md5, md5_status, member)
             )
 
     if n_rows == 0:
         raise ValueError(f"{cif_path} has no {EXT} category; nothing to localise")
     logger.info("%d external data entries found", n_rows)
+    if mismatched:
+        logger.warning(
+            "%d existing file(s) did not match their published checksum but were "
+            "used anyway; see the warnings above. Use refetch=True to download "
+            "them again.",
+            len(mismatched),
+        )
     if params.dry_run:
         logger.info("Dry run: nothing written")
         return None
